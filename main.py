@@ -1,15 +1,14 @@
 
 import csv
 from difflib import SequenceMatcher
+import logging
 import re
 import sys
-import time
 import threading
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlparse
 
-import requests
 from bs4 import BeautifulSoup
 
 from scraper.search import (
@@ -19,7 +18,7 @@ from scraper.search import (
     get_category_keywords,
 )
 
-from scraper.extractor import extract_contacts
+from scraper.extractor import extract_contacts, extract_email_candidates
 from scraper.social_enrichment import (
     enrich_with_instagram,
     instagram_api_configured,
@@ -32,7 +31,12 @@ from utils.helpers import (
     is_free_email,
     email_domain_matches_website,
     contact_quality_score,
+    spreadsheet_safe_value,
 )
+from utils.safe_http import create_safe_session, safe_get
+
+
+logger = logging.getLogger(__name__)
 
 
 # ============================================================
@@ -42,7 +46,7 @@ from utils.helpers import (
 OUTPUT_FILE = Path("data") / "business_leads.csv"
 
 REQUEST_TIMEOUT = 8
-VERIFY_WORKERS = 6
+VERIFY_WORKERS = 10
 _session_local = threading.local()
 
 MIN_AUTOMATION_SCORE = 60
@@ -60,7 +64,7 @@ HEADERS = {
 def get_http_session():
     session = getattr(_session_local, "session", None)
     if session is None:
-        session = requests.Session()
+        session = create_safe_session()
         session.headers.update(HEADERS)
         _session_local.session = session
     return session
@@ -922,7 +926,8 @@ def verify_candidate(
     elif website:
 
         try:
-            response = get_http_session().get(
+            response = safe_get(
+                get_http_session(),
                 website,
                 headers=HEADERS,
                 timeout=REQUEST_TIMEOUT,
@@ -941,7 +946,11 @@ def verify_candidate(
                     html,
                     url=response.url,
                 ) or {}
-            except Exception:
+            except Exception as error:
+                logger.warning(
+                    "Business detail extraction failed (%s)",
+                    type(error).__name__,
+                )
                 result = {}
 
             result["_title"] = clean_text(
@@ -963,7 +972,7 @@ def verify_candidate(
             if candidate.get("_osm_verified"):
                 result = dict(candidate)
                 result["_website_failure"] = (
-                    f"{type(error).__name__}: {error}"
+                    type(error).__name__
                 )
             else:
                 return reject(
@@ -1034,7 +1043,24 @@ def verify_candidate(
     if whatsapp and is_fake_phone(whatsapp):
         whatsapp = ""
 
+    if not phone or not email:
+        missing = [
+            field
+            for field, value in (
+                ("phone", phone),
+                ("email", email),
+            )
+            if not value
+        ]
+        return reject(
+            "required outreach fields missing: " + ", ".join(missing)
+        )
+
     if email:
+        valid_emails = extract_email_candidates(email)
+        if not valid_emails:
+            return reject("email address is invalid")
+        email = valid_emails[0]
 
         if (
             is_free_email(email)
@@ -1162,7 +1188,7 @@ def verify_candidate(
     lead = {
         "business_name": business_name,
         "category": category,          # FIXED
-        "website": website_origin(website),
+        "website": website_origin(website) or social_profile_url,
         "phone": phone,
         "address": address,
         "email": email,
@@ -1250,7 +1276,11 @@ def deduplicate_verified(leads):
 
         # A shared corporate phone is not enough to merge different brands.
         # A domain, or the same name at the same address, is stronger.
-        if domain:
+        if domain and name and address:
+            key = f"domain-name-address:{domain}:{name}:{address}"
+        elif domain and name:
+            key = f"domain-name:{domain}:{name}"
+        elif domain:
             key = f"domain:{domain}"
         elif name and address:
             key = f"name-address:{name}:{address}"
@@ -1304,40 +1334,40 @@ def save_csv(leads):
     for lead in leads:
 
         rows.append({
-            "business_name": lead.get(
+            "business_name": spreadsheet_safe_value(lead.get(
                 "business_name",
                 ""
-            ),
-            "category": fixed_category(
+            )),
+            "category": spreadsheet_safe_value(fixed_category(
                 lead.get(
                     "category",
                     ""
                 )
-            ),
-            "website": clean_text(
+            )),
+            "website": spreadsheet_safe_value(clean_text(
                 lead.get(
                     "website",
                     ""
                 )
-            ).rstrip("/"),
-            "phone": clean_text(
+            ).rstrip("/")),
+            "phone": spreadsheet_safe_value(clean_text(
                 lead.get(
                     "phone",
                     ""
                 )
-            ),
-            "address": clean_text(
+            )),
+            "address": spreadsheet_safe_value(clean_text(
                 lead.get(
                     "address",
                     ""
                 )
-            ),
-            "email": clean_text(
+            )),
+            "email": spreadsheet_safe_value(clean_text(
                 lead.get(
                     "email",
                     ""
                 )
-            ),
+            )),
         })
 
     try:
@@ -1448,7 +1478,7 @@ def main():
             except Exception as error:
 
                 print(
-                    f"⚠ Search failed: {error}"
+                    f"⚠ Search failed ({type(error).__name__})"
                 )
 
                 continue

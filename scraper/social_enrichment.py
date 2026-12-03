@@ -48,6 +48,8 @@ from urllib.parse import urlparse
 
 import requests
 
+from utils.safe_http import create_safe_session, safe_get
+
 
 # ============================================================
 # CONFIGURATION
@@ -303,11 +305,14 @@ def fetch_instagram_business_discovery(username):
 
         try:
 
-            response = requests.get(
-                endpoint,
-                params=params,
-                timeout=REQUEST_TIMEOUT,
-            )
+            with create_safe_session() as session:
+                response = safe_get(
+                    session,
+                    endpoint,
+                    params=params,
+                    timeout=REQUEST_TIMEOUT,
+                    allow_redirects=False,
+                )
 
         except requests.RequestException as error:
 

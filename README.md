@@ -91,9 +91,25 @@ Install the added free local dependencies and start the browser app:
 
 ```powershell
 pip install -r requirements.txt
-uvicorn webapp:app --reload
+uvicorn webapp:app --host 127.0.0.1 --port 8000
 ```
 
-Open `http://127.0.0.1:8000`. The app stores job state in
+Open `http://127.0.0.1:8000` on the computer running the app. The app does not
+provide authentication; do not bind it to a LAN or public interface until
+authentication and access control are implemented.
+
+Website verification only fetches HTTP(S) on the standard web ports. It rejects
+hosts resolving to local, private, or reserved addresses, pins the checked
+address for the request, and validates each redirect before following it.
+Proxy environment settings are not used for these candidate-site requests.
+
+The app stores job state in
 `data/scraper_jobs.sqlite3`, runs the existing scraper locally, shows progress,
 and provides CSV downloads with the same six-column schema.
+
+To install the test dependencies and run the local test suite:
+
+```powershell
+pip install -r requirements-dev.txt
+python -m pytest
+```

@@ -1,17 +1,19 @@
 import csv
 import io
 import json
+import logging
+import re
 import sqlite3
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from main import (
     configure_console,
@@ -21,11 +23,17 @@ from main import (
     verify_candidate,
 )
 from scraper.search import deduplicate_businesses, discover_businesses
+from utils.helpers import spreadsheet_safe_value
 
 configure_console()
 
 
 DB_PATH = Path("data") / "scraper_jobs.sqlite3"
+MAX_CONCURRENT_JOBS = 2
+MAX_WORKERS_PER_JOB = 4
+MAX_CANDIDATES_PER_JOB = 1000
+MAX_CATEGORY_LOCATION_PAIRS = 20
+MAX_REQUEST_BODY_BYTES = 16 * 1024
 CSV_COLUMNS = [
     "business_name",
     "category",
@@ -43,19 +51,31 @@ async def lifespan(_app):
 
 
 app = FastAPI(title="Business Lead Scraper", lifespan=lifespan)
-_jobs = {}
+_jobs: dict[str, threading.Event] = {}
 _jobs_lock = threading.Lock()
+_job_slots = threading.BoundedSemaphore(MAX_CONCURRENT_JOBS)
+logger = logging.getLogger(__name__)
 
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
 
 
+@contextmanager
 def db():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(DB_PATH)
-    connection.row_factory = sqlite3.Row
-    return connection
+    connection = sqlite3.connect(DB_PATH, timeout=5)
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 5000")
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
 
 
 def init_db():
@@ -98,6 +118,13 @@ def init_db():
             );
             """
         )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_leads_job_id_id ON leads(job_id, id)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_diagnostics_job_id_id "
+            "ON diagnostics(job_id, id)"
+        )
         columns = {
             row["name"]
             for row in connection.execute("PRAGMA table_info(jobs)").fetchall()
@@ -120,8 +147,117 @@ def init_db():
 
 
 class JobRequest(BaseModel):
-    categories: list[str] = Field(min_length=1)
-    locations: list[str] = Field(min_length=1)
+    categories: list[str] = Field(min_length=1, max_length=5)
+    locations: list[str] = Field(min_length=1, max_length=10)
+
+    @field_validator("categories", "locations")
+    @classmethod
+    def normalize_values(cls, values: list[str]) -> list[str]:
+        normalized = [value.strip() for value in values]
+        if any(not value or len(value) > 120 for value in normalized):
+            raise ValueError("Search values must be 1 to 120 characters")
+        return list(dict.fromkeys(normalized))
+
+    @model_validator(mode="after")
+    def limit_search_matrix(self):
+        if len(self.categories) * len(self.locations) > MAX_CATEGORY_LOCATION_PAIRS:
+            raise ValueError("Too many category/location combinations")
+        return self
+
+
+class RequestBodyLimitMiddleware:
+    def __init__(self, app, max_body_bytes: int):
+        self.app = app
+        self.max_body_bytes = max_body_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope.get("headers", ()))
+        content_length = headers.get(b"content-length")
+        if content_length:
+            try:
+                if int(content_length) > self.max_body_bytes:
+                    await self._reject(send)
+                    return
+            except ValueError:
+                await self._reject(send, status_code=400)
+                return
+
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            if message["type"] != "http.request":
+                continue
+            body.extend(message.get("body", b""))
+            if len(body) > self.max_body_bytes:
+                await self._reject(send)
+                return
+            if not message.get("more_body", False):
+                break
+
+        consumed = False
+
+        async def replay_receive():
+            nonlocal consumed
+            if not consumed:
+                consumed = True
+                return {
+                    "type": "http.request",
+                    "body": bytes(body),
+                    "more_body": False,
+                }
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
+    @staticmethod
+    async def _reject(send, status_code: int = 413):
+        payload = json.dumps({
+            "detail": (
+                "Request body is too large"
+                if status_code == 413
+                else "Invalid Content-Length"
+            )
+        }).encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": status_code,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(payload)).encode("ascii")),
+            ],
+        })
+        await send({
+            "type": "http.response.body",
+            "body": payload,
+        })
+
+
+app.add_middleware(
+    RequestBodyLimitMiddleware,
+    max_body_bytes=MAX_REQUEST_BODY_BYTES,
+)
+
+
+_SECRET_QUERY_PATTERN = re.compile(
+    r"(?i)\b((?:access_token|api[_-]?key|token|password|secret)\s*[=:]\s*['\"]?)[^&\s,'\"]+"
+)
+_BEARER_PATTERN = re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/-]+=*")
+_URL_CREDENTIAL_PATTERN = re.compile(r"(?i)(https?://)[^/@\s]+@")
+_URL_QUERY_PATTERN = re.compile(r"(?i)(https?://[^\s?#]+)[?#][^\s]*")
+
+
+def sanitize_diagnostic(message):
+    safe_message = str(message or "")
+    safe_message = _SECRET_QUERY_PATTERN.sub(r"\1[REDACTED]", safe_message)
+    safe_message = _BEARER_PATTERN.sub(r"\1[REDACTED]", safe_message)
+    safe_message = _URL_CREDENTIAL_PATTERN.sub(r"\1[REDACTED]@", safe_message)
+    return _URL_QUERY_PATTERN.sub(r"\1?[REDACTED]", safe_message)
 
 
 def update_job(job_id, **values):
@@ -135,6 +271,7 @@ def update_job(job_id, **values):
 
 
 def add_diagnostic(job_id, message):
+    message = sanitize_diagnostic(message)
     with db() as connection:
         connection.execute(
             "INSERT INTO diagnostics(job_id, message, created_at) VALUES (?, ?, ?)",
@@ -172,13 +309,13 @@ def run_job(job_id, categories, locations):
     try:
         update_job(job_id, status="running", phase="Preparing sources")
         candidates = []
+        cancelled = _jobs[job_id]
         for category_input in categories:
             category = fixed_category(category_input)
             for location in locations:
-                with _jobs_lock:
-                    if _jobs.get(job_id, {}).get("cancelled"):
-                        update_job(job_id, status="cancelled", phase="Cancelled")
-                        return
+                if cancelled.is_set():
+                    update_job(job_id, status="cancelled", phase="Cancelled")
+                    return
                 update_job(
                     job_id,
                     phase=f"Scanning {category} in {location}",
@@ -188,8 +325,13 @@ def run_job(job_id, categories, locations):
                     candidate["category"] = category
                     candidate["requested_category"] = category
                     candidate["requested_location"] = location
-                candidates.extend(found)
+                remaining = MAX_CANDIDATES_PER_JOB - len(candidates)
+                candidates.extend(found[:remaining])
                 update_job(job_id, discovered=len(candidates))
+                if len(candidates) >= MAX_CANDIDATES_PER_JOB:
+                    break
+            if len(candidates) >= MAX_CANDIDATES_PER_JOB:
+                break
 
         candidates = deduplicate_businesses(candidates)
         verified = []
@@ -209,16 +351,19 @@ def run_job(job_id, categories, locations):
             )
             return lead, reasons
 
-        with ThreadPoolExecutor(max_workers=6) as executor:
+        # Verification is network-bound. Use more workers so contact fetching
+        # is not serialized behind slow or unreachable business websites.
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS_PER_JOB) as executor:
             futures = {
                 executor.submit(verify_one, candidate): candidate
                 for candidate in candidates
             }
             for index, future in enumerate(as_completed(futures), start=1):
-                with _jobs_lock:
-                    if _jobs.get(job_id, {}).get("cancelled"):
-                        update_job(job_id, status="cancelled", phase="Cancelled")
-                        return
+                if cancelled.is_set():
+                    for pending in futures:
+                        pending.cancel()
+                    update_job(job_id, status="cancelled", phase="Cancelled")
+                    return
                 try:
                     lead, reasons = future.result()
                 except Exception as error:
@@ -247,13 +392,13 @@ def run_job(job_id, categories, locations):
             ),
             reverse=True,
         )
-        complete = sum(
-            bool(lead.get("website"))
-            and bool(lead.get("phone"))
-            and bool(lead.get("email"))
-            for lead in verified
-        )
+        # Verification now requires both phone and email, so every persisted
+        # result is a complete outreach lead.
+        complete = len(verified)
         for lead in verified:
+            if cancelled.is_set():
+                update_job(job_id, status="cancelled", phase="Cancelled")
+                return
             save_lead(job_id, lead)
         update_job(
             job_id,
@@ -261,12 +406,34 @@ def run_job(job_id, categories, locations):
             phase="Complete",
             verified=len(verified),
             complete=complete,
-            partial=len(verified) - complete,
+            partial=0,
             rejected=rejected,
         )
     except Exception as error:
-        add_diagnostic(job_id, f"{type(error).__name__}: {error}")
-        update_job(job_id, status="failed", phase="Failed", error=str(error))
+        error_message = f"Job failed ({type(error).__name__})"
+        try:
+            add_diagnostic(job_id, error_message)
+        except sqlite3.Error as diagnostic_error:
+            logger.error(
+                "Could not persist job diagnostic (%s)",
+                type(diagnostic_error).__name__,
+            )
+        try:
+            update_job(
+                job_id,
+                status="failed",
+                phase="Failed",
+                error=error_message,
+            )
+        except sqlite3.Error as update_error:
+            logger.error(
+                "Could not persist failed job state (%s)",
+                type(update_error).__name__,
+            )
+    finally:
+        with _jobs_lock:
+            _jobs.pop(job_id, None)
+        _job_slots.release()
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -322,24 +489,56 @@ def index():
 
 @app.post("/api/jobs")
 def create_job(request: JobRequest):
+    if not _job_slots.acquire(blocking=False):
+        raise HTTPException(
+            status_code=503,
+            detail="Discovery capacity is full; retry later",
+            headers={"Retry-After": "5"},
+        )
+
     job_id = uuid.uuid4().hex
     now = utc_now()
-    with db() as connection:
-        connection.execute(
-            """
-            INSERT INTO jobs(id, categories, locations, status, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (job_id, ",".join(request.categories), ",".join(request.locations), "queued", now, now),
-        )
+    try:
+        with db() as connection:
+            connection.execute(
+                """
+                INSERT INTO jobs(id, categories, locations, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    ",".join(request.categories),
+                    ",".join(request.locations),
+                    "queued",
+                    now,
+                    now,
+                ),
+            )
+    except Exception as error:
+        _job_slots.release()
+        raise HTTPException(
+            status_code=503,
+            detail="Could not queue the discovery job",
+        ) from error
+
+    cancel_event = threading.Event()
     with _jobs_lock:
-        _jobs[job_id] = {"cancelled": False}
+        _jobs[job_id] = cancel_event
     thread = threading.Thread(
         target=run_job,
         args=(job_id, request.categories, request.locations),
         daemon=True,
     )
-    thread.start()
+    try:
+        thread.start()
+    except RuntimeError as error:
+        with _jobs_lock:
+            _jobs.pop(job_id, None)
+        _job_slots.release()
+        message = "Job worker could not start"
+        add_diagnostic(job_id, f"{message} ({type(error).__name__})")
+        update_job(job_id, status="failed", phase="Failed", error=message)
+        raise HTTPException(status_code=503, detail=message) from error
     return {"id": job_id, "status": "queued"}
 
 
@@ -354,15 +553,25 @@ def get_job(job_id: str):
 
 @app.post("/api/jobs/{job_id}/cancel")
 def cancel_job(job_id: str):
+    with db() as connection:
+        row = connection.execute(
+            "SELECT status FROM jobs WHERE id = ?",
+            (job_id,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(404, "Job not found")
+
     with _jobs_lock:
-        if job_id not in _jobs:
-            raise HTTPException(404, "Job not found")
-        _jobs[job_id]["cancelled"] = True
-    return {"id": job_id, "status": "cancelling"}
+        cancel_event = _jobs.get(job_id)
+        if cancel_event is not None:
+            cancel_event.set()
+            return {"id": job_id, "status": "cancelling"}
+    return {"id": job_id, "status": row["status"]}
 
 
 @app.get("/api/jobs/{job_id}/leads")
 def get_leads(job_id: str):
+    get_job(job_id)
     with db() as connection:
         rows = connection.execute(
             "SELECT business_name, category, website, phone, address, email FROM leads WHERE job_id = ? ORDER BY id",
@@ -373,12 +582,19 @@ def get_leads(job_id: str):
 
 @app.get("/api/jobs/{job_id}/diagnostics")
 def get_diagnostics(job_id: str):
+    get_job(job_id)
     with db() as connection:
         rows = connection.execute(
             "SELECT message, created_at FROM diagnostics WHERE job_id = ? ORDER BY id",
             (job_id,),
         ).fetchall()
-    return [dict(row) for row in rows]
+    return [
+        {
+            "message": sanitize_diagnostic(row["message"]),
+            "created_at": row["created_at"],
+        }
+        for row in rows
+    ]
 
 
 @app.get("/api/jobs/{job_id}/csv")
@@ -387,7 +603,13 @@ def download_csv(job_id: str):
     output = io.StringIO()
     writer = csv.DictWriter(output, fieldnames=CSV_COLUMNS)
     writer.writeheader()
-    writer.writerows(rows)
+    writer.writerows([
+        {
+            column: spreadsheet_safe_value(row.get(column))
+            for column in CSV_COLUMNS
+        }
+        for row in rows
+    ])
     return StreamingResponse(
         iter([output.getvalue().encode("utf-8-sig")]),
         media_type="text/csv",

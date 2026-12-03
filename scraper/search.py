@@ -1,3 +1,4 @@
+import logging
 import re
 import time
 import os
@@ -18,16 +19,29 @@ from utils.helpers import (
     is_directory,
     is_bad_url_path,
 )
+from utils.safe_http import create_safe_session, safe_get
+
+logger = logging.getLogger(__name__)
 
 
 # ============================================================
 # SETTINGS
 # ============================================================
 
-WEB_WORKERS = 2
-RESULTS_PER_QUERY = 12
-MAX_RETRIES = 2
+WEB_WORKERS = 3
+RESULTS_PER_QUERY = 18
+MAX_RETRIES = 3
 REQUEST_TIMEOUT = 8
+SEARCH_EMAIL_REGEX = re.compile(
+    r"(?<![A-Z0-9._%+\-])"
+    r"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}"
+    r"(?![A-Z0-9._%+\-])",
+    re.IGNORECASE,
+)
+SEARCH_PHONE_REGEX = re.compile(
+    r"(?<!\d)(?:\+?91[\s.\-]?)?(?:0[\s.\-]?)?"
+    r"[6-9]\d{4}[\s.\-]?\d{5}(?!\d)"
+)
 # Search snippets often omit the city even when the query contains it.  An
 # exact category match is enough to reach website verification, where the
 # stricter category, location, and contact checks are applied.
@@ -644,6 +658,26 @@ def normalize_url(url):
         return url
 
 
+def extract_search_contacts(text):
+        """Extract public contact values exposed in search-result text."""
+        value = str(text or "")
+        emails = [
+            match.lower()
+            for match in SEARCH_EMAIL_REGEX.findall(value)
+        ]
+        phones = []
+        for match in SEARCH_PHONE_REGEX.findall(value):
+            digits = re.sub(r"\D", "", match)
+            if digits.startswith("91") and len(digits) == 12:
+                digits = digits[2:]
+            if digits.startswith("0") and len(digits) == 11:
+                digits = digits[1:]
+            if len(digits) == 10 and digits[0] in "6789":
+                if digits not in phones:
+                    phones.append(digits)
+        return (phones[0] if phones else "", emails[0] if emails else "")
+
+
 def is_blocked_domain(url):
     domain = get_domain(url)
     root = root_domain(url)
@@ -776,6 +810,10 @@ def build_queries(category, location):
             f'"{canonical}" {quoted_location} "about us"',
             f'"{canonical}" {quoted_location} "contact us"',
             f'"{canonical}" {quoted_location} official website',
+            f'"{canonical}" {quoted_location} phone',
+            f'"{canonical}" {quoted_location} email',
+            f'"{canonical}" {quoted_location} address',
+            f'"{canonical}" {quoted_location} booking',
         ])
 
     # Remove duplicates
@@ -849,10 +887,19 @@ def search_one_query(query):
             ])
 
             if not retryable:
+                logger.warning(
+                    "Web search request failed (%s)",
+                    type(exc).__name__,
+                )
                 return []
 
             if attempt < MAX_RETRIES:
                 time.sleep(1.0 + attempt)
+            else:
+                logger.warning(
+                    "Web search retries exhausted (%s)",
+                    type(exc).__name__,
+                )
 
     return []
 
@@ -886,57 +933,63 @@ def discover_osm_businesses(category, location, wanted):
 
     headers = {"User-Agent": "TN-Lead-Scraper/1.0 (local-business-research)"}
     try:
-        geocode = requests.get(
-            OSM_NOMINATIM_URL,
-            params={
-                "q": location,
-                "format": "jsonv2",
-                "limit": 10,
-                "addressdetails": 1,
-            },
-            headers=headers,
-            timeout=OSM_TIMEOUT,
-        )
-        geocode.raise_for_status()
-        places = geocode.json()
-        if not places:
-            print(f"  ! OSM geocoding returned no place for [{location}]")
-            return []
+        with create_safe_session() as session:
+            geocode = safe_get(
+                session,
+                OSM_NOMINATIM_URL,
+                params={
+                    "q": location,
+                    "format": "jsonv2",
+                    "limit": 10,
+                    "addressdetails": 1,
+                },
+                headers=headers,
+                timeout=OSM_TIMEOUT,
+            )
+            geocode.raise_for_status()
+            places = geocode.json()
+            if not places:
+                print(f"  ! OSM geocoding returned no place for [{location}]")
+                return []
 
-        requested = re.sub(r"[^a-z0-9]+", " ", location.lower()).strip()
-        place_types = {"city", "town", "village", "municipality", "suburb"}
-        ranked_places = sorted(
-            places,
-            key=lambda place: (
-                place.get("type") in place_types,
-                requested in str(place.get("display_name", "")).lower(),
-                -abs(
-                    float(place["boundingbox"][1])
-                    - float(place["boundingbox"][0])
-                ) * abs(
-                    float(place["boundingbox"][3])
-                    - float(place["boundingbox"][2])
+            requested = re.sub(r"[^a-z0-9]+", " ", location.lower()).strip()
+            place_types = {"city", "town", "village", "municipality", "suburb"}
+            ranked_places = sorted(
+                places,
+                key=lambda place: (
+                    place.get("type") in place_types,
+                    requested in str(place.get("display_name", "")).lower(),
+                    -abs(
+                        float(place["boundingbox"][1])
+                        - float(place["boundingbox"][0])
+                    ) * abs(
+                        float(place["boundingbox"][3])
+                        - float(place["boundingbox"][2])
+                    ),
                 ),
-            ),
-            reverse=True,
+                reverse=True,
+            )
+            place = ranked_places[0]
+            south, north, west, east = place["boundingbox"]
+            clauses = "".join(
+                f'nwr["{key}"="{value}"]({south},{west},{north},{east});'
+                for key, value in tags_to_search
+            )
+            query = f"[out:json][timeout:25];({clauses});out center tags;"
+            response = session.post(
+                OSM_OVERPASS_URL,
+                data={"data": query},
+                headers=headers,
+                timeout=OSM_TIMEOUT + 10,
+                allow_redirects=False,
+            )
+            response.raise_for_status()
+            elements = response.json().get("elements", [])
+    except (KeyError, ValueError, requests.RequestException) as error:
+        logger.warning(
+            "OpenStreetMap discovery failed for a search location (%s)",
+            type(error).__name__,
         )
-        place = ranked_places[0]
-        south, north, west, east = place["boundingbox"]
-        clauses = "".join(
-            f'nwr["{key}"="{value}"]({south},{west},{north},{east});'
-            for key, value in tags_to_search
-        )
-        query = f"[out:json][timeout:25];({clauses});out center tags;"
-        response = requests.post(
-            OSM_OVERPASS_URL,
-            data={"data": query},
-            headers=headers,
-            timeout=OSM_TIMEOUT + 10,
-        )
-        response.raise_for_status()
-        elements = response.json().get("elements", [])
-    except (KeyError, ValueError, requests.RequestException):
-        print(f"  ! OSM discovery failed for [{location}]")
         return []
 
     if not elements:
@@ -1041,58 +1094,68 @@ def discover_google_places(category, location, wanted):
     candidates = []
     seen_place_ids = set()
 
-    for keyword in queries:
-        try:
-            response = requests.post(
-                GOOGLE_PLACES_URL,
-                headers=headers,
-                json={
-                    "textQuery": f"{keyword} in {location}, India",
-                    "pageSize": 20,
-                    "languageCode": "en",
-                },
-                timeout=OSM_TIMEOUT,
-            )
-            response.raise_for_status()
-            places = response.json().get("places", [])
-        except (ValueError, requests.RequestException):
-            continue
-
-        for place in places:
-            place_id = str(place.get("id", "")).strip()
-            name = str((place.get("displayName") or {}).get("text", "")).strip()
-            website = normalize_url(place.get("websiteUri", ""))
-
-            if not place_id or place_id in seen_place_ids:
-                continue
-            seen_place_ids.add(place_id)
-
-            if not name or is_bad_candidate(name, website):
+    with create_safe_session() as session:
+        for keyword in queries:
+            try:
+                response = session.post(
+                    GOOGLE_PLACES_URL,
+                    headers=headers,
+                    json={
+                        "textQuery": f"{keyword} in {location}, India",
+                        "pageSize": 20,
+                        "languageCode": "en",
+                    },
+                    timeout=OSM_TIMEOUT,
+                    allow_redirects=False,
+                )
+                response.raise_for_status()
+                places = response.json().get("places", [])
+            except (ValueError, requests.RequestException) as error:
+                logger.warning(
+                    "Google Places discovery failed (%s)",
+                    type(error).__name__,
+                )
                 continue
 
-            candidates.append({
-                "business_name": name,
-                "name": name,
-                "category": category,
-                "website": website,
-                "url": website,
-                "address": str(place.get("formattedAddress", "")).strip(),
-                "phone": str(
-                    place.get("internationalPhoneNumber", "")
-                ).strip(),
-                "email": "",
-                "whatsapp": "",
-                "source": "google_places",
-                "search_location": location,
-                "search_score": 45,
-                "_category_evidence": f"{category} Google Places",
-                "_location_evidence": str(
-                    place.get("formattedAddress", "")
-                ).strip() or location,
-                "_category_verified": True,
-                "_location_verified": True,
-                "_google_verified": True,
-            })
+            for place in places:
+                place_id = str(place.get("id", "")).strip()
+                name = str(
+                    (place.get("displayName") or {}).get("text", "")
+                ).strip()
+                website = normalize_url(place.get("websiteUri", ""))
+
+                if not place_id or place_id in seen_place_ids:
+                    continue
+                seen_place_ids.add(place_id)
+
+                if not name or is_bad_candidate(name, website):
+                    continue
+
+                candidates.append({
+                    "business_name": name,
+                    "name": name,
+                    "category": category,
+                    "website": website,
+                    "url": website,
+                    "address": str(
+                        place.get("formattedAddress", "")
+                    ).strip(),
+                    "phone": str(
+                        place.get("internationalPhoneNumber", "")
+                    ).strip(),
+                    "email": "",
+                    "whatsapp": "",
+                    "source": "google_places",
+                    "search_location": location,
+                    "search_score": 45,
+                    "_category_evidence": f"{category} Google Places",
+                    "_location_evidence": str(
+                        place.get("formattedAddress", "")
+                    ).strip() or location,
+                    "_category_verified": True,
+                    "_location_verified": True,
+                    "_google_verified": True,
+                })
 
     return candidates
 
@@ -1183,7 +1246,10 @@ def discover_businesses(category, location, wanted=50):
 
     candidates = []
 
-    seen_domains = set()
+    # Keep a small number of results per domain.  A domain can legitimately
+    # represent multiple branches, but unlimited results from one directory
+    # or franchise site would crowd out independent businesses.
+    domain_counts = {}
 
     for item in raw_results:
 
@@ -1216,11 +1282,9 @@ def discover_businesses(category, location, wanted=50):
         if not domain:
             continue
 
-        # Deduplicate domains
-        if domain in seen_domains:
+        if domain_counts.get(domain, 0) >= 3:
             continue
-
-        seen_domains.add(domain)
+        domain_counts[domain] = domain_counts.get(domain, 0) + 1
 
         score = 0
 
@@ -1237,6 +1301,9 @@ def discover_businesses(category, location, wanted=50):
         )
 
         text = f"{title} {snippet}".lower()
+        snippet_phone, snippet_email = extract_search_contacts(
+            f"{title} {snippet}"
+        )
 
         if "contact" in text:
             score += 5
@@ -1257,8 +1324,8 @@ def discover_businesses(category, location, wanted=50):
             "website": url,
             "url": url,
             "address": "",
-            "phone": "",
-            "email": "",
+            "phone": snippet_phone,
+            "email": snippet_email,
             "whatsapp": "",
             "source": "web_search",
             "search_location": location,
@@ -1323,7 +1390,9 @@ def discover_businesses(category, location, wanted=50):
                 + location_match_score(title, snippet, location)
             ),
             "snippet": snippet,
-            "_category_evidence": f"{title} {snippet} {canonical}",
+            # Do not inject the requested category into its own evidence.
+            # Verification must prove the category from the result itself.
+            "_category_evidence": f"{title} {snippet}",
             "_location_evidence": f"{title} {snippet}",
             "_social_verified": True,
         })
@@ -1337,10 +1406,10 @@ def discover_businesses(category, location, wanted=50):
     # outreach details before entering the verification pipeline.
     for candidate in osm_candidates:
         domain = root_domain(candidate.get("website", ""))
-        if domain and domain in seen_domains:
+        if domain and domain_counts.get(domain, 0) >= 3:
             continue
         if domain:
-            seen_domains.add(domain)
+            domain_counts[domain] = domain_counts.get(domain, 0) + 1
         candidates.append(candidate)
 
     google_candidates = discover_google_places(
@@ -1350,10 +1419,10 @@ def discover_businesses(category, location, wanted=50):
     )
     for candidate in google_candidates:
         domain = root_domain(candidate.get("website", ""))
-        if domain and domain in seen_domains:
+        if domain and domain_counts.get(domain, 0) >= 3:
             continue
         if domain:
-            seen_domains.add(domain)
+            domain_counts[domain] = domain_counts.get(domain, 0) + 1
         candidates.append(candidate)
 
     candidates = deduplicate_businesses(candidates)
@@ -1431,7 +1500,12 @@ def deduplicate_businesses(businesses):
         name_identity = f"{name}:{address}" if name and address else name
         name_key = f"{domain}:{name_identity}" if domain and name_identity else name_identity
 
-        if domain and domain in seen_domains:
+        domain_identity = (
+            f"{domain}:{name_identity}"
+            if domain and name_identity
+            else domain
+        )
+        if domain_identity and domain_identity in seen_domains:
             continue
         if osm_key and osm_key in seen_names:
             continue
@@ -1447,8 +1521,8 @@ def deduplicate_businesses(businesses):
         if name_key and name_key in seen_names:
             continue
 
-        if domain:
-            seen_domains.add(domain)
+        if domain_identity:
+            seen_domains.add(domain_identity)
 
         if phone_key:
             seen_phones.add(phone_key)

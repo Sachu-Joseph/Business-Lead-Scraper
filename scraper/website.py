@@ -11,6 +11,7 @@ from config import (
     USER_AGENT,
     REQUEST_TIMEOUT,
 )
+from utils.safe_http import create_safe_session, safe_get
 
 
 HEADERS = {
@@ -26,16 +27,11 @@ def fetch_page(url):
 
     try:
 
-        response = requests.get(
-
+        response = safe_get(
+            create_safe_session(),
             url,
-
             headers=HEADERS,
-
             timeout=REQUEST_TIMEOUT,
-
-            allow_redirects=True,
-
         )
 
         if response.status_code >= 400:

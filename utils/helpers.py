@@ -60,10 +60,26 @@ BAD_URL_PATH_SEGMENTS = (
     "/career/",
     "/vacancy/",
 )
+SIGNED_NUMBER_PATTERN = re.compile(r"^[+-]\d[\d\s().-]*$")
 
 
 def normalize_phone_digits(phone):
     return re.sub(r"\D", "", str(phone or ""))
+
+
+def spreadsheet_safe_value(value):
+    """Keep exported values from being interpreted as spreadsheet formulas."""
+    if value is None:
+        return ""
+
+    text = str(value)
+    stripped = text.lstrip(" \t\r\n\v\f\u00a0\ufeff")
+    if stripped.startswith(("+", "-")) and SIGNED_NUMBER_PATTERN.fullmatch(stripped):
+        return text
+    if stripped.startswith(("=", "+", "-", "@")):
+        return "'" + text
+
+    return text
 
 
 def is_fake_phone(phone):

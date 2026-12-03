@@ -43,6 +43,7 @@ from urllib.parse import (
 
 import requests
 from bs4 import BeautifulSoup
+from utils.safe_http import create_safe_session, safe_get
 
 
 # ============================================================
@@ -126,6 +127,25 @@ BOOKING_PAGE_WORDS = (
     "schedule",
     "reserve",
 )
+
+DETAIL_PAGE_PATHS = (
+    "/contact",
+    "/contact-us",
+    "/contactus",
+    "/about",
+    "/about-us",
+    "/locations",
+    "/location",
+    "/find-us",
+    "/book",
+    "/booking",
+    "/appointments",
+    "/shop",
+    "/store",
+)
+
+MAX_DETAIL_PAGES = 8
+FETCH_RETRIES = 2
 
 LOCATION_PAGE_WORDS = (
     "location",
@@ -368,7 +388,7 @@ _session_local = threading.local()
 def get_http_session():
     session = getattr(_session_local, "session", None)
     if session is None:
-        session = requests.Session()
+        session = create_safe_session()
         _session_local.session = session
     return session
 
@@ -433,50 +453,111 @@ def fetch_html(
         "Connection": "keep-alive",
     }
 
+    for attempt in range(FETCH_RETRIES + 1):
+        try:
+            response = safe_get(
+                get_http_session(),
+                url,
+                headers=headers,
+                timeout=timeout,
+            )
+
+            status = response.status_code
+            final_url = response.url or url
+
+            content_type = (
+                response.headers.get(
+                    "Content-Type",
+                    "",
+                )
+                .lower()
+            )
+
+            if status >= 400:
+                if status in {408, 425, 429} or status >= 500:
+                    if attempt < FETCH_RETRIES:
+                        continue
+                return "", final_url, status
+
+            # Avoid trying to parse PDFs/images/etc.
+            if content_type and not any(
+                item in content_type
+                for item in (
+                    "text/html",
+                    "application/xhtml+xml",
+                )
+            ):
+                return "", final_url, status
+
+            html = response.text
+
+            if not html or len(html) < 50:
+                return "", final_url, status
+
+            return html, final_url, status
+
+        except requests.RequestException:
+            if attempt < FETCH_RETRIES:
+                continue
+            return "", url, 0
+
+        except Exception:
+            return "", url, 0
+
+    return "", url, 0
+
+
+def find_sitemap_detail_pages(
+    origin,
+    timeout=8,
+    user_agent=None,
+):
+    """Find contact/location pages that are not linked from the homepage."""
+    if not origin:
+        return []
+
+    headers = {
+        "User-Agent": user_agent or DEFAULT_USER_AGENT,
+        "Accept": "application/xml,text/xml,text/plain;q=0.9,*/*;q=0.5",
+    }
+
     try:
-        response = get_http_session().get(
-            url,
+        response = safe_get(
+            get_http_session(),
+            origin.rstrip("/") + "/sitemap.xml",
             headers=headers,
             timeout=timeout,
-            allow_redirects=True,
         )
+        if response.status_code >= 400:
+            return []
 
-        status = response.status_code
-        final_url = response.url or url
-
-        content_type = (
-            response.headers.get(
-                "Content-Type",
-                "",
-            )
-            .lower()
+        locations = re.findall(
+            r"<loc>\s*(https?://[^<\s]+)\s*</loc>",
+            response.text,
+            flags=re.IGNORECASE,
         )
+    except requests.RequestException:
+        return []
 
-        if status >= 400:
-            return "", final_url, status
-
-        # Avoid trying to parse PDFs/images/etc.
-        if content_type and not any(
-            item in content_type
-            for item in (
-                "text/html",
-                "application/xhtml+xml",
+    detail_pages = []
+    for location in locations:
+        if not same_domain(location, origin):
+            continue
+        lowered = location.lower()
+        if any(
+            word in lowered
+            for word in (
+                *CONTACT_PAGE_WORDS,
+                *ABOUT_PAGE_WORDS,
+                *LOCATION_PAGE_WORDS,
+                *BOOKING_PAGE_WORDS,
+                *COMMERCE_PAGE_WORDS,
+                *ORDER_PAGE_WORDS,
             )
         ):
-            return "", final_url, status
+            detail_pages.append(location)
 
-        html = response.text
-
-        if not html or len(html) < 50:
-            return "", final_url, status
-
-        return html, final_url, status
-
-    except requests.RequestException:
-        return "", url, 0
-
-    except Exception:
-        return "", url, 0
+    return list(dict.fromkeys(detail_pages))
 
 
 # ============================================================
@@ -2794,10 +2875,11 @@ def extract_contacts(
     # contact page = phone/address/email
     # --------------------------------------------------------
 
-    # A homepage frequently shows only a phone or location. Continue to the
-    # contact page until we have a usable outreach channel.
-    missing_contact = not result.get("phone") or not (
-        result.get("email") or result.get("whatsapp")
+    # A homepage frequently shows only one outreach field. Continue to the
+    # detail pages until both required outreach fields are complete.
+    missing_contact = (
+        not result.get("phone")
+        or not result.get("email")
     )
 
     missing_identity = not result.get(
@@ -2844,9 +2926,30 @@ def extract_contacts(
             ):
                 priority_pages.append(page)
 
-        # A small bounded crawl improves coverage without turning a lead
-        # verification into an unbounded site scrape.
-        priority_pages = list(dict.fromkeys(priority_pages))[:4]
+        # Some sites hide these pages behind JavaScript menus, so include
+        # common same-domain paths as bounded fallbacks.
+        parsed_target = urlparse(final_url or target_url)
+        origin = (
+            f"{parsed_target.scheme}://{parsed_target.netloc}"
+            if parsed_target.scheme and parsed_target.netloc
+            else ""
+        )
+        if origin:
+            for path in DETAIL_PAGE_PATHS:
+                guessed = origin + path
+                if guessed not in priority_pages:
+                    priority_pages.append(guessed)
+            for sitemap_page in find_sitemap_detail_pages(
+                origin,
+                timeout=timeout,
+                user_agent=user_agent,
+            ):
+                if sitemap_page not in priority_pages:
+                    priority_pages.append(sitemap_page)
+
+        # A bounded crawl improves coverage without turning verification into
+        # an unbounded site scrape.
+        priority_pages = list(dict.fromkeys(priority_pages))[:MAX_DETAIL_PAGES]
 
         for page_url in priority_pages:
 
@@ -2869,11 +2972,10 @@ def extract_contacts(
                 page_result,
             )
 
-            # Stop once all useful public contact fields are available.
+            # Stop as soon as the required outreach fields are available.
             if (
                 result.get("phone")
-                and (result.get("email") or result.get("whatsapp"))
-                and result.get("address")
+                and result.get("email")
             ):
                 break
 
